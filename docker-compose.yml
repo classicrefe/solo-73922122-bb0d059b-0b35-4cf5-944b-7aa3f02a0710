@@ -1,0 +1,16 @@
+services:
+  reshoot:
+    build: .
+    image: reshoot-station:latest
+    ports:
+      - "8000:8000"
+    environment:
+      # 生产环境请改为随机强密钥
+      SECRET_KEY: "change-me-in-production"
+      RESHOOT_DB: "/data/reshot.db"
+    volumes:
+      - reshoot-data:/data
+    restart: unless-stopped
+
+volumes:
+  reshoot-data:

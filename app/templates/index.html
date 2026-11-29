@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}镜头列表 · 补拍台{% endblock %}
+{% block body %}
+<section class="card">
+  <h2>新建镜头</h2>
+  <form method="post" action="{{ url_for('shots.create_shot') }}" class="inline-form">
+    <input name="name" placeholder="镜头名称，如 第3场-雨巷" required>
+    <button type="submit">创建</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>镜头（帧条）</h2>
+  {% if shots %}
+  <table>
+    <thead><tr><th>编号</th><th>名称</th><th>创建时间</th><th></th></tr></thead>
+    <tbody>
+    {% for s in shots %}
+      <tr>
+        <td>#{{ s.id }}</td>
+        <td>{{ s.name }}</td>
+        <td class="muted">{{ s.created_at }}</td>
+        <td><a class="btn" href="{{ url_for('shots.shot_detail', shot_id=s.id) }}">剪辑台</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">还没有镜头，先在上面创建一个。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>最近补拍单</h2>
+  {% if orders %}
+  <table>
+    <thead><tr><th>单号</th><th>镜头</th><th>中间帧位</th><th>状态</th><th></th></tr></thead>
+    <tbody>
+    {% for o in orders %}
+      <tr>
+        <td>#{{ o.id }}</td>
+        <td>{{ o.shot_name }}</td>
+        <td>第 {{ o.target_position + 1 }} 帧</td>
+        <td><span class="badge status-{{ o.status }}">{{ {'open':'待交件','matched':'核对通过已替换','mismatch':'核对未通过'}[o.status] }}</span></td>
+        <td><a class="btn" href="{{ url_for('orders.order_detail', order_id=o.id) }}">查看</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无补拍单。</p>
+  {% endif %}
+</section>
+{% endblock %}

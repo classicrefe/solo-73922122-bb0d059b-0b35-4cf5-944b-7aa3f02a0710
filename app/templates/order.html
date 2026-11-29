@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}补拍单 #{{ order.id }}{% endblock %}
+{% block body %}
+<nav class="crumbs"><a href="{{ url_for('shots.shot_detail', shot_id=order.shot_id) }}">← 回到镜头 #{{ order.shot_id }}（{{ order.shot_name }}）</a></nav>
+
+<section class="card">
+  <h2>补拍单 #{{ order.id }}
+    <span class="badge status-{{ order.status }}">
+      {{ {'open':'待交件','matched':'核对通过已替换','mismatch':'核对未通过'}[order.status] }}
+    </span>
+  </h2>
+  <p class="muted">
+    中间帧：第 {{ order.target_position + 1 }} 帧 ·
+    开单时间 {{ order.created_at }}
+    {% if order.decided_at %}· 判定时间 {{ order.decided_at }}{% endif %}
+  </p>
+  {% if order.detail %}<p>{{ order.detail }}</p>{% endif %}
+</section>
+
+<section class="card">
+  <h2>开单留档的三张原图（前 / 目标 / 后）</h2>
+  <ul class="frame-strip">
+    {% for s in snapshots %}
+    <li class="frame-cell">
+      <img src="{{ url_for('orders.snapshot_image', snapshot_id=s.id) }}" alt="{{ s.slot }}">
+      <div class="frame-meta">
+        <b>{{ {'prev':'前一帧','target':'目标帧（待替换）','next':'后一帧'}[s.slot] }}</b>
+        <code class="hash" title="{{ s.sha256 }}">{{ s.sha256[:10] }}…</code>
+      </div>
+      <div class="muted small">开单帧位 第 {{ s.position + 1 }} 帧 · frame#{{ s.frame_id }}</div>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+
+<section class="card">
+  <h2>交回新图</h2>
+  {% if order.status == 'open' %}
+  <form method="post" enctype="multipart/form-data"
+        action="{{ url_for('orders.submit', order_id=order.id) }}" class="inline-form">
+    <input type="file" name="image" accept="image/png" required>
+    <button type="submit">交回 PNG（≤2MiB，第一张有效）</button>
+  </form>
+  <p class="muted small">核对条件：上面三帧仍按原次序相邻、且仍是开单时的三张原图，才替换目标帧；否则新图留单复看，帧条不变。</p>
+  {% else %}
+  <div class="verdict">
+    <h3>已交件图（留档复看）</h3>
+    {% if order.new_content %}
+    <img class="new-image" src="{{ url_for('orders.new_image', order_id=order.id) }}" alt="交回新图">
+    <p><code class="hash" title="{{ order.new_sha256 }}">{{ order.new_sha256 }}</code></p>
+    {% endif %}
+    <p>本单已判定。重送任何 PNG 都只回报原结果，不会再次核对或替换。</p>
+    <form method="post" enctype="multipart/form-data"
+          action="{{ url_for('orders.submit', order_id=order.id) }}" class="inline-form">
+      <input type="file" name="image" accept="image/png" required>
+      <button type="submit" class="btn">重送一张（验证幂等）</button>
+    </form>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}
+{% block script %}
+<script>
+// 3 秒轮询：另一窗口交件后，本窗口状态与新图自动出现
+setInterval(async () => {
+  try {
+    const r = await fetch('{{ url_for("orders.order_json", order_id=order.id) }}',
+      { headers: { 'Accept': 'application/json' } });
+    if (!r.ok) return;
+    const data = await r.json();
+    const badge = document.querySelector('.badge.status-{{ order.status }}');
+    if (badge && !badge.classList.contains('status-' + data.status)) location.reload();
+  } catch (_) { /* 忽略 */ }
+}, 3000);
+</script>
+{% endblock %}

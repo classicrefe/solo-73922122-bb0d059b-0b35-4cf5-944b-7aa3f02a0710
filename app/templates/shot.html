@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+{% block title %}镜头 #{{ shot.id }} {{ shot.name }} · 剪辑台{% endblock %}
+{% block body %}
+<nav class="crumbs"><a href="{{ url_for('shots.index') }}">← 镜头列表</a></nav>
+
+<section class="card">
+  <h2>镜头 #{{ shot.id }} {{ shot.name }}
+    <span class="muted small">（{{ frames|length }} / {{ max_frames }} 帧）</span>
+  </h2>
+
+  <form method="post" enctype="multipart/form-data"
+        action="{{ url_for('shots.add_frame', shot_id=shot.id) }}" class="inline-form">
+    <input type="file" name="image" accept="image/png" required>
+    <select name="position">
+      <option value="">追加到末尾</option>
+      {% for i in range(frames|length + 1) %}
+        <option value="{{ i }}">插到第 {{ i + 1 }} 帧之前</option>
+      {% endfor %}
+    </select>
+    <button type="submit" {% if frames|length >= max_frames %}disabled{% endif %}>上传 PNG（≤2MiB）</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>帧条
+    <span class="muted small">↑↓ 调序后点「保存帧序」；删帧/插帧即时生效</span>
+  </h2>
+  {% if frames %}
+  <form method="post" action="{{ url_for('shots.reorder', shot_id=shot.id) }}">
+    <ul class="frame-strip" id="frameStrip">
+      {% for f in frames %}
+      <li class="frame-cell" data-id="{{ f.id }}">
+        <img src="{{ url_for('shots.frame_image', frame_id=f.id) }}" alt="第 {{ f.position + 1 }} 帧">
+        <div class="frame-meta">
+          <b>第 <span class="pos-label">{{ f.position + 1 }}</span> 帧</b>
+          <code class="hash" title="{{ f.sha256 }}">{{ f.sha256[:10] }}…</code>
+        </div>
+        <div class="frame-actions">
+          <button type="button" class="btn small move-up" {% if loop.first %}disabled{% endif %}>↑</button>
+          <button type="button" class="btn small move-down" {% if loop.last %}disabled{% endif %}>↓</button>
+          <button type="submit" class="btn small danger"
+                  formaction="{{ url_for('shots.delete_frame', frame_id=f.id) }}"
+                  formmethod="post"
+                  onclick="return confirm('删除这一帧？');">删</button>
+          <input type="hidden" name="order" value="{{ f.id }}">
+        </div>
+        <div class="order-action">
+          {% if not loop.first and not loop.last %}
+          <form method="post" action="{{ url_for('orders.open_order', shot_id=shot.id) }}" class="mini-form">
+            <input type="hidden" name="target_position" value="{{ f.position }}">
+            <button type="submit" class="btn small accent">以此帧开补拍单</button>
+          </form>
+          {% else %}
+          <span class="muted small">首尾帧不可开单</span>
+          {% endif %}
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    <p><button type="submit" class="btn">保存帧序</button></p>
+  </form>
+  {% else %}
+  <p class="muted">帧条为空，先上传第一张 PNG。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>本镜头补拍单</h2>
+  {% if orders %}
+  <table>
+    <thead><tr><th>单号</th><th>中间帧位</th><th>状态</th><th>说明</th><th></th></tr></thead>
+    <tbody>
+    {% for o in orders %}
+      <tr>
+        <td>#{{ o.id }}</td>
+        <td>第 {{ o.target_position + 1 }} 帧</td>
+        <td><span class="badge status-{{ o.status }}">{{ {'open':'待交件','matched':'核对通过已替换','mismatch':'核对未通过'}[o.status] }}</span></td>
+        <td class="muted small">{{ o.detail or '' }}</td>
+        <td><a class="btn small" href="{{ url_for('orders.order_detail', order_id=o.id) }}">打开</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无补拍单。</p>
+  {% endif %}
+</section>
+{% endblock %}
+{% block script %}
+<script>
+// 调序：纯前端交换，提交后由后端整体重排
+(function () {
+  const strip = document.getElementById('frameStrip');
+  if (!strip) return;
+  function renumber() {
+    strip.querySelectorAll('.frame-cell').forEach((cell, i) => {
+      cell.querySelector('.pos-label').textContent = i + 1;
+      cell.querySelector('input[name="order"]').value = cell.dataset.id;
+      cell.querySelector('.move-up').disabled = (i === 0);
+      cell.querySelector('.move-down').disabled = (i === strip.children.length - 1);
+    });
+  }
+  strip.addEventListener('click', (e) => {
+    const cell = e.target.closest('.frame-cell');
+    if (e.target.classList.contains('move-up') && cell.previousElementSibling) {
+      strip.insertBefore(cell, cell.previousElementSibling);
+      renumber();
+    } else if (e.target.classList.contains('move-down') && cell.nextElementSibling) {
+      strip.insertBefore(cell.nextElementSibling, cell);
+      renumber();
+    }
+  });
+  // 轮询 JSON，另一窗口的剪辑/交件结果 3 秒内自动浮现
+  setInterval(async () => {
+    try {
+      const r = await fetch('{{ url_for("shots.shot_json", shot_id=shot.id) }}',
+        { headers: { 'Accept': 'application/json' } });
+      if (!r.ok) return;
+      const data = await r.json();
+      const countEl = document.querySelector('h2 .small');
+      if (countEl) countEl.textContent = '（' + data.frame_count + ' / {{ max_frames }} 帧）';
+      // 帧增删或顺序变化时整页刷新，避免和用户正在做的调序操作打架
+      const ids = data.frames.map(f => String(f.id)).join(',');
+      const current = [...strip.querySelectorAll('input[name="order"]')].map(i => i.value).join(',');
+      if (ids !== current) location.reload();
+    } catch (_) { /* 轮询失败静默 */ }
+  }, 3000);
+})();
+</script>
+{% endblock %}
