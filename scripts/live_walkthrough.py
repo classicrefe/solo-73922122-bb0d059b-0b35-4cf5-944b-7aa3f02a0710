@@ -16,6 +16,7 @@ import hashlib
 import urllib.request
 import urllib.parse
 import urllib.error
+import http.cookiejar
 import json
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
@@ -37,10 +38,19 @@ def make_png(color):
 
 
 class Client:
-    """带 cookie 的极简 multipart 客户端（标准库，不引第三方依赖）。"""
+    """带 cookie 的极简 multipart 客户端（标准库，不引第三方依赖）。
+
+    flash 消息靠 Flask 的 session cookie 在 302 重定向间传递，用标准库
+    CookieJar 自动处理 Set-Cookie（含 flash 消费后的过期清空）。
+    """
 
     def __init__(self, base):
         self.base = base.rstrip("/")
+        self.cookie_jar = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cookie_jar)
+        )
+        # 供个别直接用 urllib 的场景读取/拼装 Cookie 头
         self.cookie = None
 
     def _request(self, path, data=None, headers=None):
@@ -49,20 +59,19 @@ class Client:
         if headers:
             for k, v in headers.items():
                 req.add_header(k, v)
-        if self.cookie:
-            req.add_header("Cookie", self.cookie)
         try:
-            resp = urllib.request.urlopen(req)
+            resp = self._opener.open(req)
         except urllib.error.HTTPError as e:
             resp = e
-        sc = resp.headers.get("Set-Cookie")
-        if sc:
-            self.cookie = sc.split(";", 1)[0]
+        # 立即读完并缓存：确保重定向后的最终页真的被 GET
+        # （flash 只在模板渲染时消费，不读响应体会让消息一直堆在 session 里）
+        resp._cached_body = resp.read()
+        resp.read = lambda: resp._cached_body
+        self.cookie = "; ".join(f"{c.name}={c.value}" for c in self.cookie_jar) or None
         # HTTPError 只有 .code，统一补一个 .status 方便断言
         if not hasattr(resp, "status"):
             resp.status = resp.code
         return resp
-
     def get(self, path):
         return self._request(path)
 
@@ -137,13 +146,8 @@ def main(base):
     editor.post_form(f"/frames/{ids[0]}/delete", {})                            # 删首帧
     ids = [f["id"] for f in editor.shot_json(shot_id)["frames"]]
     # 末帧挪到最前：开单三帧仍相邻且原图未动
-    boundary_enc = urllib.parse.urlencode([("order", str(ids[-1]))] +
-                                          [("order", str(i)) for i in ids[:-1]])
-    req = urllib.request.Request(base + f"/shots/{shot_id}/reorder",
-                                 data=boundary_enc.encode(),
-                                 headers={"Content-Type": "application/x-www-form-urlencoded",
-                                          "Cookie": editor.cookie or ""}, method="POST")
-    urllib.request.urlopen(req).read()
+    editor.post_form(f"/shots/{shot_id}/reorder",
+                     [("order", str(ids[-1]))] + [("order", str(i)) for i in ids[:-1]])
     order = photographer.order_json(order_id)
     check("剪辑期间补拍单仍为待交件，三张原图留档不变",
           order["status"] == "open"
@@ -202,11 +206,8 @@ def main(base):
     order3_id = max(o["id"] for o in editor.shot_json(shot_id)["orders"])
     ids = [f["id"] for f in editor.shot_json(shot_id)["frames"]]
     moved = [ids[0], ids[2], ids[1]] + ids[3:]  # 交换第2、3帧
-    body = urllib.parse.urlencode([("order", str(i)) for i in moved]).encode()
-    req = urllib.request.Request(base + f"/shots/{shot_id}/reorder", data=body,
-                                 headers={"Content-Type": "application/x-www-form-urlencoded",
-                                          "Cookie": editor.cookie or ""}, method="POST")
-    urllib.request.urlopen(req).read()
+    editor.post_form(f"/shots/{shot_id}/reorder",
+                     [("order", str(i)) for i in moved])
     resp = photographer.post_png(f"/orders/{order3_id}/submit",
                                  make_png((5, 5, 5)), accept_json=True)
     verdict4 = json.loads(resp.read())
@@ -224,6 +225,85 @@ def main(base):
                                  make_png((6, 6, 6)), accept_json=True)
     verdict5 = json.loads(resp.read())
     check("随后交有效 PNG 仍被受理并出结论", verdict5["status"] in ("matched", "mismatch"))
+
+    print("== 场景 8：中段试剪 —— 窗口 A 剪下一段，窗口 B 插帧，再按剪口接回 ==")
+    # 新建干净镜头，上传 7 帧
+    editor.post_form("/shots", {"name": "走查镜头-试剪"})
+    html = editor.get("/").read().decode()
+    cut_shot = int(html.split('href="/shots/')[1].split('"')[0])
+    cut_pngs = [make_png(c) for c in
+                [(10, 10, 200), (20, 120, 200), (30, 200, 180),
+                 (120, 200, 30), (200, 160, 20), (200, 60, 20), (150, 20, 200)]]
+    for png in cut_pngs:
+        editor.post_png(f"/shots/{cut_shot}/frames", png)
+    before_ids = [f["id"] for f in editor.shot_json(cut_shot)["frames"]]
+    # 剪下第 3–5 帧（position 2..4），两侧各留 2 帧
+    resp = editor.post_form(f"/shots/{cut_shot}/cut",
+                            {"start_position": "2", "end_position": "4"})
+    check("剪下成功", resp.status == 200)
+    data = editor.shot_json(cut_shot)
+    check("帧条只剩 4 帧且位置压实",
+          [f["id"] for f in data["frames"]] == [before_ids[0], before_ids[1],
+                                                 before_ids[5], before_ids[6]]
+          and [f["position"] for f in data["frames"]] == [0, 1, 2, 3])
+    check("暂存段保留原帧 ID 与顺序、剪口两帧正确",
+          data["staging"] is not None
+          and [f["id"] for f in data["staging"]["frames"]] == before_ids[2:5]
+          and data["staging"]["left_frame_id"] == before_ids[1]
+          and data["staging"]["right_frame_id"] == before_ids[5])
+    # 有暂存段时再剪被拒
+    resp = editor.post_form(f"/shots/{cut_shot}/cut",
+                            {"start_position": "1", "end_position": "1"})
+    check("暂存未处理前禁止再剪", "已有暂存段" in resp.read().decode())
+    # 暂存帧原图可取回
+    staged_id = data["staging"]["frames"][0]["id"]
+    check("暂存帧原图可取回且与剪下前一致",
+          editor.get(f"/staged-frames/{staged_id}/raw").read() == cut_pngs[2])
+
+    # 窗口 B：在剪口之间（position 2）插两帧
+    window_b = Client(base)
+    window_b.post_png(f"/shots/{cut_shot}/frames", make_png((1, 1, 1)),
+                      extra={"position": "2"})
+    window_b.post_png(f"/shots/{cut_shot}/frames", make_png((2, 2, 2)),
+                      extra={"position": "3"})
+    mid_data = editor.shot_json(cut_shot)
+    inserted_ids = [f["id"] for f in mid_data["frames"] if f["id"] not in before_ids]
+    check("另一窗口插入 2 帧，暂存段不受影响",
+          len(inserted_ids) == 2 and mid_data["staging"] is not None)
+
+    # 窗口 A 接回：暂存段紧接左帧之后，保留相对顺序、原帧 ID 与原图
+    resp = editor.post_form(f"/shots/{cut_shot}/reattach", {})
+    check("接回成功", resp.status == 200)
+    data = editor.shot_json(cut_shot)
+    expect_ids = (before_ids[:2] + before_ids[2:5] + inserted_ids
+                  + before_ids[5:])
+    check("接回位置在左帧之后、各帧相对顺序保留",
+          [f["id"] for f in data["frames"]] == expect_ids)
+    check("接回后位置连续 0..8 且暂存记录已清",
+          [f["position"] for f in data["frames"]] == list(range(9))
+          and data["staging"] is None)
+    check("接回保留原帧 ID 与原图",
+          editor.get(f"/frames/{before_ids[3]}/raw").read() == cut_pngs[3])
+
+    print("== 场景 9：试剪剪口失效 —— 删边界帧接回被拒，帧条与暂存段照留 ==")
+    editor.post_form(f"/shots/{cut_shot}/cut",
+                     {"start_position": "1", "end_position": "2"})
+    data = editor.shot_json(cut_shot)
+    left_id = data["staging"]["left_frame_id"]
+    strip_snapshot = [f["id"] for f in data["frames"]]
+    staged_snapshot = [f["id"] for f in data["staging"]["frames"]]
+    editor.post_form(f"/frames/{left_id}/delete", {})
+    resp = editor.post_form(f"/shots/{cut_shot}/reattach", {})
+    body = resp.read().decode()
+    check("剪口左帧缺失时拒绝接回并说明原因", "左帧已不在帧条" in body)
+    data = editor.shot_json(cut_shot)
+    check("拒绝后帧条与暂存段原样保留",
+          data["staging"] is not None
+          and [f["id"] for f in data["staging"]["frames"]] == staged_snapshot
+          and [f["id"] for f in data["frames"]] ==
+          [i for i in strip_snapshot if i != left_id])
+    editor.post_form(f"/shots/{cut_shot}/discard-staging", {})
+    check("丢弃后暂存清空", editor.shot_json(cut_shot)["staging"] is None)
 
     print()
     if check.failed:

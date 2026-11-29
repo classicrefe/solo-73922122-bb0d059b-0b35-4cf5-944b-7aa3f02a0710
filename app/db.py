@@ -55,6 +55,26 @@ SCHEMA = [
         sha256    TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS cut_staging (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        shot_id          INTEGER NOT NULL UNIQUE REFERENCES shot(id),
+        left_frame_id    INTEGER NOT NULL,
+        right_frame_id   INTEGER NOT NULL,
+        created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS staged_frame (
+        id          INTEGER PRIMARY KEY,
+        staging_id  INTEGER NOT NULL REFERENCES cut_staging(id) ON DELETE CASCADE,
+        seq         INTEGER NOT NULL,
+        position    INTEGER NOT NULL,
+        content     BLOB NOT NULL,
+        sha256      TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_staged_frame_staging ON staged_frame(staging_id, seq)",
 ]
 
 

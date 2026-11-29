@@ -453,6 +453,250 @@ class ReshootTestCase(unittest.TestCase):
         replayed = [r for r in results if r["replayed"]]
         self.assertEqual(len(replayed), 1)
 
+    # ---------- 中段试剪 ----------
+
+    def test_21_cut_moves_segment_to_staging(self):
+        shot_id, images = self.seed_shot(7)
+        ids = frame_ids(self.client, shot_id)
+        rv = self.client.post(f"/shots/{shot_id}/cut",
+                              data={"start_position": "2", "end_position": "4"},
+                              follow_redirects=True)
+        self.assertIn("已剪下", rv.get_data(as_text=True))
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        # 帧条只剩左右两段、位置压实
+        self.assertEqual([f["id"] for f in data["frames"]],
+                         [ids[0], ids[1], ids[5], ids[6]])
+        self.assertEqual([f["position"] for f in data["frames"]], [0, 1, 2, 3])
+        # 暂存段保留原帧 ID、原顺序，剪口记录紧挨切段的两帧
+        self.assertIsNotNone(data["staging"])
+        self.assertEqual([f["id"] for f in data["staging"]["frames"]],
+                         [ids[2], ids[3], ids[4]])
+        self.assertEqual(data["staging"]["left_frame_id"], ids[1])
+        self.assertEqual(data["staging"]["right_frame_id"], ids[5])
+        # 暂存帧原图可取回且与剪下前一致
+        staged_id = data["staging"]["frames"][1]["id"]
+        self.assertEqual(
+            self.client.get(f"/staged-frames/{staged_id}/raw").data, images[3]
+        )
+
+    def test_22_cut_requires_frame_on_both_sides(self):
+        shot_id, _ = self.seed_shot(5)
+        ids = frame_ids(self.client, shot_id)
+        # 含首帧 / 含末帧都拒绝
+        rv = self.client.post(f"/shots/{shot_id}/cut",
+                              data={"start_position": "0", "end_position": "2"},
+                              follow_redirects=True)
+        self.assertIn("首帧或末帧", rv.get_data(as_text=True))
+        rv = self.client.post(f"/shots/{shot_id}/cut",
+                              data={"start_position": "3", "end_position": "4"},
+                              follow_redirects=True)
+        self.assertIn("首帧或末帧", rv.get_data(as_text=True))
+        # 帧条未动、无暂存段
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        self.assertEqual([f["id"] for f in data["frames"]], ids)
+        self.assertIsNone(data["staging"])
+
+    def test_23_only_one_staged_segment_at_a_time(self):
+        shot_id, _ = self.seed_shot(6)
+        self.client.post(f"/shots/{shot_id}/cut",
+                         data={"start_position": "2", "end_position": "3"},
+                         follow_redirects=True)
+        before = self.client.get(f"/shots/{shot_id}.json").get_json()
+        rv = self.client.post(f"/shots/{shot_id}/cut",
+                              data={"start_position": "1", "end_position": "1"},
+                              follow_redirects=True)
+        self.assertIn("已有暂存段", rv.get_data(as_text=True))
+        after = self.client.get(f"/shots/{shot_id}.json").get_json()
+        # 第二次剪下完全未生效
+        self.assertEqual(
+            [f["id"] for f in after["frames"]],
+            [f["id"] for f in before["frames"]],
+        )
+        self.assertEqual(
+            [f["id"] for f in after["staging"]["frames"]],
+            [f["id"] for f in before["staging"]["frames"]],
+        )
+
+    def test_24_reattach_restores_ids_and_order(self):
+        shot_id, images = self.seed_shot(7)
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(f"/shots/{shot_id}/cut",
+                         data={"start_position": "2", "end_position": "4"})
+        # 另一窗口在剪口中间插一帧
+        insert_png = make_png((1, 200, 90))
+        upload(self.client, f"/shots/{shot_id}/frames", insert_png,
+               extra={"position": "2"})
+        rv = self.client.post(f"/shots/{shot_id}/reattach", follow_redirects=True)
+        self.assertIn("接回", rv.get_data(as_text=True))
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        self.assertIsNone(data["staging"])
+        new_id = next(f["id"] for f in data["frames"] if f["id"] not in ids)
+        # 暂存段紧接左帧之后，帧条各帧相对顺序保留
+        self.assertEqual(
+            [f["id"] for f in data["frames"]],
+            [ids[0], ids[1], ids[2], ids[3], ids[4], new_id, ids[5], ids[6]],
+        )
+        self.assertEqual([f["position"] for f in data["frames"]], list(range(8)))
+        # 原帧 ID、原图都保留
+        self.assertEqual(
+            self.client.get(f"/frames/{ids[3]}/raw").data, images[3]
+        )
+
+    def test_25_reattach_fails_when_boundary_gone_or_reversed(self):
+        shot_id, _ = self.seed_shot(6)
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(f"/shots/{shot_id}/cut",
+                         data={"start_position": "2", "end_position": "3"})
+        # 删掉剪口左帧：拒绝接回，帧条与暂存段照留
+        self.client.post(f"/frames/{ids[1]}/delete", follow_redirects=True)
+        rv = self.client.post(f"/shots/{shot_id}/reattach", follow_redirects=True)
+        self.assertIn("左帧已不在帧条", rv.get_data(as_text=True))
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        self.assertIsNotNone(data["staging"])
+        self.assertEqual(
+            [f["id"] for f in data["staging"]["frames"]], [ids[2], ids[3]]
+        )
+
+        # 丢弃后重建，再测顺序颠倒
+        self.client.post(f"/shots/{shot_id}/discard-staging")
+        for _ in range(3):
+            upload(self.client, f"/shots/{shot_id}/frames", make_png((7, 7, 7)))
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        self.assertEqual(len(data["frames"]), 6)
+        self.client.post(f"/shots/{shot_id}/cut",
+                         data={"start_position": "1", "end_position": "2"})
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        left_id = data["staging"]["left_frame_id"]
+        right_id = data["staging"]["right_frame_id"]
+        live = [f["id"] for f in data["frames"]]
+        li, ri = live.index(left_id), live.index(right_id)
+        moved = live[:]
+        moved[li], moved[ri] = moved[ri], moved[li]
+        self.client.post(
+            f"/shots/{shot_id}/reorder",
+            data=MultiDict([("order", str(i)) for i in moved]),
+        )
+        rv = self.client.post(f"/shots/{shot_id}/reattach", follow_redirects=True)
+        self.assertIn("顺序已颠倒", rv.get_data(as_text=True))
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        self.assertIsNotNone(data["staging"])
+        self.assertEqual([f["id"] for f in data["frames"]], moved)
+
+    def test_26_reattach_over_24_rejected(self):
+        shot_id, _ = self.seed_shot(6)
+        self.client.post(f"/shots/{shot_id}/cut",
+                         data={"start_position": "2", "end_position": "3"})
+        # 补到帧条 23 帧，加上暂存 2 帧接回后 25 帧
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        for _ in range(23 - len(data["frames"])):
+            upload(self.client, f"/shots/{shot_id}/frames", make_png((3, 3, 3)))
+        rv = self.client.post(f"/shots/{shot_id}/reattach", follow_redirects=True)
+        self.assertIn("超过 24 帧上限", rv.get_data(as_text=True))
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        self.assertIsNotNone(data["staging"])
+        self.assertEqual(len(data["frames"]), 23)
+        # 删一帧后 22+2=24，接回成功
+        boundary = {data["staging"]["left_frame_id"],
+                    data["staging"]["right_frame_id"]}
+        victim = next(f["id"] for f in data["frames"] if f["id"] not in boundary)
+        self.client.post(f"/frames/{victim}/delete")
+        self.client.post(f"/shots/{shot_id}/reattach", follow_redirects=True)
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        self.assertIsNone(data["staging"])
+        self.assertEqual(len(data["frames"]), 24)
+
+    def test_27_discard_clears_staging_keeps_strip(self):
+        shot_id, _ = self.seed_shot(5)
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(f"/shots/{shot_id}/cut",
+                         data={"start_position": "1", "end_position": "2"})
+        before = [f["id"] for f in
+                  self.client.get(f"/shots/{shot_id}.json").get_json()["frames"]]
+        rv = self.client.post(f"/shots/{shot_id}/discard-staging",
+                              follow_redirects=True)
+        self.assertIn("丢弃", rv.get_data(as_text=True))
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        self.assertIsNone(data["staging"])
+        self.assertEqual([f["id"] for f in data["frames"]], before)
+        # 丢弃后可再剪
+        rv = self.client.post(f"/shots/{shot_id}/cut",
+                              data={"start_position": "1", "end_position": "1"},
+                              follow_redirects=True)
+        self.assertIn("已剪下", rv.get_data(as_text=True))
+
+    def test_28_staging_persists_across_restart(self):
+        shot_id, images = self.seed_shot(6)
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(f"/shots/{shot_id}/cut",
+                         data={"start_position": "2", "end_position": "3"})
+        app2 = create_app({"TESTING": True, "DB_PATH": self.db_path})
+        client2 = app2.test_client()
+        data = client2.get(f"/shots/{shot_id}.json").get_json()
+        self.assertIsNotNone(data["staging"])
+        self.assertEqual([f["id"] for f in data["staging"]["frames"]],
+                         [ids[2], ids[3]])
+        self.assertEqual(data["staging"]["left_frame_id"], ids[1])
+        self.assertEqual(data["staging"]["right_frame_id"], ids[4])
+        # 重启后仍可接回，原图不变
+        client2.post(f"/shots/{shot_id}/reattach", follow_redirects=True)
+        data = client2.get(f"/shots/{shot_id}.json").get_json()
+        self.assertEqual([f["id"] for f in data["frames"]], ids)
+        self.assertEqual(
+            client2.get(f"/frames/{ids[2]}/raw").data, images[2]
+        )
+
+    def test_29_staged_frames_count_as_removed_on_submit(self):
+        """补拍交件核对：暂存中的帧视为已移出；接回后按帧条照常核对。"""
+        shot_id, images = self.seed_shot(7)
+        ids = frame_ids(self.client, shot_id)
+        # 以第 4 帧（position 3）为中间帧开单，三帧为 ids[2..4]
+        self.client.post(f"/shots/{shot_id}/orders",
+                         data={"target_position": "3"})
+        # 剪下含目标帧的一段
+        self.client.post(f"/shots/{shot_id}/cut",
+                         data={"start_position": "2", "end_position": "4"})
+        rv = self.client.post(
+            "/orders/1/submit",
+            data={"image": (io.BytesIO(make_png((1, 1, 1))), "n.png")},
+            content_type="multipart/form-data",
+            headers={"Accept": "application/json"},
+        )
+        verdict = rv.get_json()
+        self.assertEqual(verdict["status"], "mismatch")
+        self.assertIn("目标一帧已从帧条删除", verdict["detail"])
+        # 接回后原 ID/原图恢复，新单按帧条正常核对通过
+        self.client.post(f"/shots/{shot_id}/reattach")
+        self.client.post(f"/shots/{shot_id}/orders",
+                         data={"target_position": "3"})
+        new_png = make_png((9, 99, 199))
+        rv = self.client.post(
+            "/orders/2/submit",
+            data={"image": (io.BytesIO(new_png), "n.png")},
+            content_type="multipart/form-data",
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(rv.get_json()["status"], "matched")
+        # 已有交件结论照留
+        self.assertEqual(
+            self.client.get("/orders/1.json").get_json()["status"], "mismatch"
+        )
+
+    def test_30_cut_and_reattach_are_atomic_records(self):
+        """剪下/接回后帧条与暂存记录在同一视图里一致（无半生效）。"""
+        shot_id, _ = self.seed_shot(5)
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(f"/shots/{shot_id}/cut",
+                         data={"start_position": "1", "end_position": "2"})
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        # 帧条与暂存的帧 ID 合起来恰好是原帧条，不重不漏
+        combined = [f["id"] for f in data["frames"]] + \
+                   [f["id"] for f in data["staging"]["frames"]]
+        self.assertEqual(sorted(combined), sorted(ids))
+        self.client.post(f"/shots/{shot_id}/reattach")
+        data = self.client.get(f"/shots/{shot_id}.json").get_json()
+        self.assertIsNone(data["staging"])
+        self.assertEqual(sorted(f["id"] for f in data["frames"]), sorted(ids))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -57,3 +57,7 @@ th, td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid #edf
 .mini-form { margin: 0; }
 .new-image { max-width: 360px; max-height: 260px; background: #eef1f4; border-radius: 6px; }
 .verdict { border-top: 1px dashed #cbd2d9; padding-top: 0.8rem; }
+.staging-box { border: 1px solid #f6ad55; background: #fffaf0; border-radius: 8px; padding: 0.8rem 1rem; }
+.staging-box .inline-form { margin-top: 0.6rem; }
+.staged-cell { border-color: #f6ad55; background: #fffdf5; }
+#cutCard label { display: inline-flex; align-items: center; gap: 0.35rem; }

@@ -32,9 +32,11 @@ def create_app(test_config=None):
 
     from .shots import bp as shots_bp
     from .orders import bp as orders_bp
+    from .cuts import bp as cuts_bp
 
     app.register_blueprint(shots_bp)
     app.register_blueprint(orders_bp)
+    app.register_blueprint(cuts_bp)
 
     @app.errorhandler(413)
     def request_too_large(_err):

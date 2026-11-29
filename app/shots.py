@@ -70,9 +70,12 @@ def create_shot():
 
 @bp.route("/shots/<int:shot_id>")
 def shot_detail(shot_id):
+    from .cuts import list_staged
+
     db = get_db()
     shot = get_shot_or_404(db, shot_id)
     frames = list_frames(db, shot_id)
+    staging, staged = list_staged(db, shot_id)
     orders = db.execute(
         "SELECT * FROM reshoot_order WHERE shot_id=? ORDER BY id DESC", (shot_id,)
     ).fetchall()
@@ -80,6 +83,8 @@ def shot_detail(shot_id):
         "shot.html",
         shot=shot,
         frames=frames,
+        staging=staging,
+        staged=staged,
         orders=orders,
         max_frames=current_app.config["MAX_FRAMES_PER_SHOT"],
     )
@@ -103,10 +108,13 @@ def shot_json(shot_id):
         "WHERE shot_id=? ORDER BY id",
         (shot_id,),
     ).fetchall()
+    from .cuts import staging_json_for_shot
+
     return jsonify(
         shot_id=shot_id,
         frame_count=len(frames),
         frames=frames,
+        staging=staging_json_for_shot(db, shot_id),
         orders=[dict(o) for o in orders],
     )
 

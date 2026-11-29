@@ -64,6 +64,68 @@
   {% endif %}
 </section>
 
+<section class="card" id="cutCard">
+  <h2>中段试剪
+    <span class="muted small">选起止帧剪下一段暂存；两侧各至少留一帧，接回前不能再剪</span>
+  </h2>
+  {% if staging %}
+  <div class="staging-box">
+    <p>
+      暂存段共 <b>{{ staged|length }}</b> 帧 ·
+      剪口：左帧 frame#{{ staging.left_frame_id }} ／ 右帧 frame#{{ staging.right_frame_id }} ·
+      暂存于 {{ staging.created_at }}
+    </p>
+    <ul class="frame-strip">
+      {% for sf in staged %}
+      <li class="frame-cell staged-cell">
+        <img src="{{ url_for('cuts.staged_image', staged_id=sf.id) }}" alt="暂存帧 {{ sf.id }}">
+        <div class="frame-meta">
+          <b>暂存帧 frame#{{ sf.id }}</b>
+          <code class="hash" title="{{ sf.sha256 }}">{{ sf.sha256[:10] }}…</code>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    <p class="muted small">
+      接回条件：剪口两帧都还在本镜头帧条中、顺序未颠倒，且接回后不超过 {{ max_frames }} 帧；
+      满足时暂存段紧接左帧之后插回，保留原帧 ID 与原图。条件不满足会说明原因，帧条与暂存段都不动。
+    </p>
+    <div class="inline-form">
+      <form method="post" action="{{ url_for('cuts.reattach_segment', shot_id=shot.id) }}">
+        <button type="submit" class="btn accent">接回暂存段</button>
+      </form>
+      <form method="post" action="{{ url_for('cuts.discard_staging', shot_id=shot.id) }}">
+        <button type="submit" class="btn danger"
+                onclick="return confirm('丢弃后暂存帧将无法找回，确认丢弃？');">丢弃暂存段</button>
+      </form>
+    </div>
+  </div>
+  {% else %}
+  {% if frames|length >= 3 %}
+  <form method="post" action="{{ url_for('cuts.cut_segment', shot_id=shot.id) }}" class="inline-form">
+    <label>起帧
+      <select name="start_position">
+        {% for f in frames %}
+        <option value="{{ f.position }}">第 {{ f.position + 1 }} 帧</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>止帧
+      <select name="end_position">
+        {% for f in frames %}
+        <option value="{{ f.position }}" {% if loop.last %}disabled{% endif %}>第 {{ f.position + 1 }} 帧{% if loop.last %}（末帧不可选）{% endif %}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit" class="btn">剪下暂存</button>
+    <span class="muted small">切段含起止帧；不能含首帧或末帧，剪下后两侧各至少留一帧。</span>
+  </form>
+  {% else %}
+  <p class="muted">帧条不足 3 帧，无法保证剪下后两侧各留一帧。</p>
+  {% endif %}
+  {% endif %}
+</section>
+
 <section class="card">
   <h2>本镜头补拍单</h2>
   {% if orders %}
@@ -91,7 +153,7 @@
 // 调序：纯前端交换，提交后由后端整体重排
 (function () {
   const strip = document.getElementById('frameStrip');
-  if (!strip) return;
+  if (strip) {
   function renumber() {
     strip.querySelectorAll('.frame-cell').forEach((cell, i) => {
       cell.querySelector('.pos-label').textContent = i + 1;
@@ -110,7 +172,8 @@
       renumber();
     }
   });
-  // 轮询 JSON，另一窗口的剪辑/交件结果 3 秒内自动浮现
+  }
+  // 轮询 JSON，另一窗口的剪辑/交件/试剪结果 3 秒内自动浮现
   setInterval(async () => {
     try {
       const r = await fetch('{{ url_for("shots.shot_json", shot_id=shot.id) }}',
@@ -119,10 +182,14 @@
       const data = await r.json();
       const countEl = document.querySelector('h2 .small');
       if (countEl) countEl.textContent = '（' + data.frame_count + ' / {{ max_frames }} 帧）';
-      // 帧增删或顺序变化时整页刷新，避免和用户正在做的调序操作打架
+      // 帧增删或顺序变化、暂存段出现/消失时整页刷新，避免和用户正在做的调序操作打架
       const ids = data.frames.map(f => String(f.id)).join(',');
-      const current = [...strip.querySelectorAll('input[name="order"]')].map(i => i.value).join(',');
-      if (ids !== current) location.reload();
+      const current = strip
+        ? [...strip.querySelectorAll('input[name="order"]')].map(i => i.value).join(',')
+        : '';
+      const stagingNow = data.staging ? data.staging.id : null;
+      const stagingBefore = {{ staging.id if staging else 'null' }};
+      if (ids !== current || stagingNow !== stagingBefore) location.reload();
     } catch (_) { /* 轮询失败静默 */ }
   }, 3000);
 })();
